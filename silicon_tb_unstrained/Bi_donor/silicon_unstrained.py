@@ -4,8 +4,11 @@ Basis per atom: (s,px,py,pz,dxy,dyz,dzx,dx2-y2,d3z2-r2,s*).
 With SOC: orbital-major (s up,s down,px up,px down,...).
 No strain, impurity, Zeeman term, or surface passivation is included.
 """
+import time
 import numpy as np
+import scipy.sparse as sp
 from scipy.sparse import coo_matrix
+from scipy.sparse.linalg import eigsh, LinearOperator, splu
 
 #----------------------------------
 # hopping parameters
@@ -161,7 +164,8 @@ def make_real_space(ncells=10, periodic=True, spin=True):
             add_blocks(src,dst,t); add_blocks(dst,src,t.conj().T)
     dim=len(q)*norb
     h=coo_matrix((np.concatenate(values),(np.concatenate(rows),np.concatenate(cols))),shape=(dim,dim)).tocsr()
-    h.sum_duplicates(); h.eliminate_zeros()
+    h.sum_duplicates()
+    h.eliminate_zeros()
     return h,q*A/4
 
 # H_k = bloch_hamiltonian([0,0,0], spin=True)
@@ -175,3 +179,82 @@ def make_real_space(ncells=10, periodic=True, spin=True):
 
 # print(H.shape)
 # print(positions.shape)
+
+# Fast shift-invert eigensolver for complex Hermitian sparse H.
+# Order of preference:
+#   1. pydiso: MKL Pardiso in native complex-Hermitian LDL^H mode (upper triangle only).
+#      ~4x faster factorisation and ~3.5x less memory than option 2.
+#   2. pypardiso: MKL Pardiso, real-only, so it solves the exact real 2N system
+#      [[Re M, -Im M], [Im M, Re M]]. Correct, but memory-hungry.
+#   3. SciPy SuperLU with a symmetric-structure ordering.
+# All three accept a block of right-hand sides (matmat), which LOBPCG uses.
+
+def shift_invert_op(H, sigma, refine=0):
+    n = H.shape[0]
+    M = (H - sigma*sp.identity(n, format='csr', dtype=H.dtype)).tocsr()
+    cplx = np.iscomplexobj(M.data)
+    try:
+        from pydiso.mkl_solver import MKLPardisoSolver
+        mtype = 'complex_hermitian_indefinite' if cplx else 'real_symmetric_indefinite'
+        solver = MKLPardisoSolver(sp.triu(M, format='csr'), matrix_type=mtype,
+                                  max_iterative_refinement_steps=refine)
+        mv = lambda b: solver.solve(np.ascontiguousarray(b, dtype=M.dtype))
+    except ImportError:
+        try:
+            import pypardiso
+            R = sp.bmat([[M.real, -M.imag], [M.imag, M.real]], format='csr') if cplx else M
+            psolver = pypardiso.PyPardisoSolver()
+            psolver.factorize(R)
+            if cplx:
+                def mv(b):  # b: (n,) or (n, m); Pardiso handles multiple right-hand sides
+                    b = np.asarray(b)
+                    y = psolver.solve(R, np.concatenate([b.real, b.imag], axis=0))
+                    return y[:n] + 1j*y[n:]
+            else:
+                mv = lambda b: psolver.solve(R, np.asarray(b))
+        except ImportError:
+            # symmetric-structure ordering: ~3x faster than SciPy's default COLAMD
+            lu = splu(M.tocsc(), permc_spec='MMD_AT_PLUS_A', options=dict(SymmetricMode=True))
+            mv = lu.solve
+    return LinearOperator((n, n), matvec=lambda b: mv(np.asarray(b).ravel()),
+                          matmat=lambda B: mv(np.asarray(B)), dtype=H.dtype)
+
+def eigs_near(H, sigma, k=40, tol=1e-10, **kw):
+    """ARPACK shift-invert. Single-vector Lanczos can drop members of exactly
+    degenerate multiplets (12-fold Delta-valley shells here): request ~2x the
+    states you need and trust only the lowest complete levels, or use the
+    LOBPCG block solver (silicon_pure_box.solve_edge) when completeness matters."""
+    OPinv = shift_invert_op(H, sigma)
+    vals, vecs = eigsh(H, k=k, sigma=sigma, which='LM', OPinv=OPinv, tol=tol, **kw)
+    idx = np.argsort(vals)
+    return vals[idx], vecs[:, idx]
+
+
+
+if __name__ == "__main__":
+    import argparse
+    p = argparse.ArgumentParser(description="States of the periodic pure-Si box nearest sigma "
+                                            "(ARPACK shift-invert via eigs_near).")
+    p.add_argument('--ncells', type=int, default=7, help='conventional cells per axis')
+    p.add_argument('--sigma', type=float, default=1.173, help='target energy (eV)')
+    p.add_argument('--k', type=int, default=40, help='number of eigenvalues (over-request: '
+                                                     'ARPACK can drop degenerate copies)')
+    args = p.parse_args()
+    NCELLS, SIGMA, K = args.ncells, args.sigma, args.k
+
+    t0 = time.perf_counter()
+    H, positions = make_real_space(ncells=NCELLS, periodic=True, spin=True)
+    t_build = time.perf_counter() - t0
+    print("Hamiltonian shape:", H.shape, "| nonzeros:", H.nnz)
+    Hc = H.tocsr()
+    sparse_bytes = Hc.data.nbytes + Hc.indices.nbytes + Hc.indptr.nbytes
+    dense_bytes = H.shape[0] * H.shape[1] * H.dtype.itemsize
+    print(f"Sparse (CSR) memory: {sparse_bytes/1024**2:.2f} MB | dense equivalent: {dense_bytes/1024**3:.2f} GB")
+
+    t0 = time.perf_counter()
+    vals, vecs = eigs_near(H, SIGMA, k=K)
+    t_eig = time.perf_counter() - t0
+
+    np.set_printoptions(precision=8, linewidth=100)
+    print(f"{K} eigenvalues nearest sigma={SIGMA} eV:\n{vals}")
+    print(f"Timing (ncells={NCELLS}): build H {t_build:.2f} s | eigenvalues {t_eig:.2f} s", flush=True)

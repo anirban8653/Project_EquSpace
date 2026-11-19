@@ -1,16 +1,28 @@
 """Unstrained substitutional Bi: Mansir et al. PRL 120, 167701, SM S1-S3.
-Requires the accompanying silicon_unstrained.py. Energies eV; lengths Angstrom.
+Requires only the accompanying silicon_unstrained.py (self-contained otherwise).
+Energies eV; lengths Angstrom.
 Periodic minimum-image impurity potential, NOT an Ewald Coulomb sum.
-Small-box shift-invert prototype; no strain or hyperfine Hamiltonian.
+No strain or hyperfine Hamiltonian yet.
+
+Solver: shift-invert LOBPCG (solve_edge below, MKL Pardiso LDL^H).
+sigma sits in the gap BELOW the donor levels and the solver looks upward, so
+the donor 1s manifold (A1 x2, T2 x6, E x4 with spin) comes back complete,
+followed by the next states. Binding energies are measured from E_c^box, the
+conduction edge of the SAME periodic box (exact, from the folded spectrum).
 """
 import argparse
+import itertools
+import resource
+import time
+import warnings
 from pathlib import Path
 import numpy as np
 from scipy.constants import physical_constants, elementary_charge, epsilon_0
 from scipy.optimize import minimize_scalar
 from scipy.sparse import coo_matrix
-from scipy.sparse.linalg import eigsh
-from silicon_unstrained import A, LAMBDA_SO, onsite, bloch_hamiltonian, make_real_space
+from scipy.sparse.linalg import lobpcg
+from silicon_unstrained import (A, BONDS, LAMBDA_SO, onsite, hopping, bloch_hamiltonian,
+                                make_real_space, shift_invert_op)
 
 # ----------------------------------------------------------------------------
 # PARAMETER BLOCK: edit here (command-line flags override these defaults)
@@ -18,9 +30,11 @@ from silicon_unstrained import A, LAMBDA_SO, onsite, bloch_hamiltonian, make_rea
 NCELLS = 4             # conventional cells per axis: int, or (Nx, Ny, Nz); box = NCELLS*A
 PERIODIC = True        # periodic boundaries: bool, or (px, py, pz) per axis
 SPIN = True            # include spin-orbit / spin degrees of freedom
-NSTATES = 12           # number of eigenstates returned by the solver
-SIGMA = None           # shift-invert target in eV; None -> CBM - 0.07
-OUT = 'results/bi_donor'
+NSTATES = 16           # states returned: the 12-state 1s manifold + a few above it
+SIGMA_BELOW = 0.35     # eV: shift-invert target = E_c^box - SIGMA_BELOW. Must lie BELOW 1s(A1):
+                       # ~71 meV when converged, but ~217 meV below E_c^box in a 4-cell box.
+DEGEN_TOL = 1e-4       # eV: levels closer than this are grouped as one degenerate level
+OUT = None             # default: results/bi_donor_<Nx>x<Ny>x<Nz>[_open][_spinless]
 # ----------------------------------------------------------------------------
 
 BOHR = physical_constants['Bohr radius'][0] * 1e10 #the Bohr radius in ångströms
@@ -28,6 +42,8 @@ COULOMB = elementary_charge / (4 * np.pi * epsilon_0) * 1e10  # the coulomb pref
 KAPPA = 11.7 # screening by silicon or dimensionless relative dielectric constant k = eps_si/eps_0
 U_BI = np.array([5.862] + [3.690]*3 + [0.0]*5 + [5.862]) # orbital-dependent corrections at the Bi atom
 LAMBDA_BI = 0.350 # Bi onsite spin-orbit parameter
+R_SSTAR = 0.058   # s*(0)/s(0) for the contact-density proxy (Mansir SM S3)
+BOX_DEGEN_TOL = 1e-6  # eV: degeneracy count of the pure-box conduction edge
 
 
 def donor_tail(r):
@@ -85,7 +101,6 @@ def make_donor(ncells=NCELLS, spin=SPIN, donor_index=None, lambda_bi=LAMBDA_BI,
     shape, lengths, pbc = box_geometry(ncells, periodic)
     h, positions = make_real_space(shape, periodic=pbc, spin=spin)
 
-    
     if donor_index is None:
         # this finds the existing atom closest to the box center.
         donor_index = int(np.argmin(np.sum((positions-lengths/2)**2, axis=1)))
@@ -97,13 +112,9 @@ def make_donor(ncells=NCELLS, spin=SPIN, donor_index=None, lambda_bi=LAMBDA_BI,
     displacement = min_image(displacement, lengths, pbc) # shortest equivalent displacement along periodic axes only
     radius = np.linalg.norm(displacement, axis=1) # calculates one distance per atom
     potential = np.zeros(len(positions))  # Initially, every atom has zero additional scalar potential
-    
-    # creates a Boolean mask identifying all atoms except the donor
-    # Five atoms, with donor_index = 2:
-    # away = [True, True, False, True, True]
-    away = np.arange(len(positions)) != donor_index
 
-    # evaluates the screened Coulomb expression only at those atoms.
+    # Boolean mask of all atoms except the donor; the tail is evaluated only there.
+    away = np.arange(len(positions)) != donor_index
     potential[away] = donor_tail(radius[away])
 
     norb = 20 if spin else 10 # Add those scalar potentials to the Hamiltonian
@@ -112,15 +123,121 @@ def make_donor(ncells=NCELLS, spin=SPIN, donor_index=None, lambda_bi=LAMBDA_BI,
     row, col = np.nonzero(correction) # Locate the correction inside the full matrix
     offset = donor_index*norb # finds the starting global basis index of the donor atom.
 
-    # Insert the correction as a sparse matrix
-    # This constructs a sparse matrix with the same dimensions as h, whose only nonzero entries lie within the donor’s onsite block.
+    # Insert the correction as a sparse matrix whose only nonzeros lie in the donor's onsite block.
     h = h + coo_matrix((correction[row, col], (offset+row, offset+col)), shape=h.shape).tocsr()
     h.eliminate_zeros()  # removes any explicitly stored zeros from the sparse matrix.
     return h, positions, donor_index, radius, potential
 
 
 
+# ============================================================================
+# PURE-Si BOX REFERENCE: E_c^box from the folded spectrum
+# (copied from silicon_pure_box.py; used ONLY to get the reference E_c^box)
+# A periodic box of Nx*Ny*Nz conventional cells contains exactly the bulk
+# Bloch states at k = 2pi/a (n1/Nx, n2/Ny, n3/Nz). Diagonalising the 40x40
+# Bloch Hamiltonian at those 4*Nx*Ny*Nz k-points gives the exact pure-box
+# spectrum in seconds; its lowest conduction energy is E_c^box, the
+# reference for donor binding energies E_B = E_c^box - E (same box size).
+# Validated against the real-space sparse solve to <= 2e-13 eV (5-16 cells).
+# ============================================================================
 
+def bloch_batch(frac, spin=True):
+    """Eigenvalues of the primitive-cell Bloch H for many k (units 2pi/a).
+    Same gauge and matrices as silicon_unstrained.bloch_hamiltonian, vectorised."""
+    h0 = onsite(spin)
+    t = np.array([hopping(d, spin) for d in BONDS])               # (4, n, n)
+    phase = np.exp(1j*(2*np.pi*np.asarray(frac)) @ (BONDS.T/4))   # (nk, 4)
+    hab = np.einsum('kd,dij->kij', phase, t)
+    nk, n = len(frac), len(h0)
+    h = np.zeros((nk, 2*n, 2*n), complex)
+    h[:, :n, :n] = h0
+    h[:, n:, n:] = h0
+    h[:, :n, n:] = hab
+    h[:, n:, :n] = hab.conj().transpose(0, 2, 1)
+    return np.linalg.eigvalsh(h)
+
+
+def box_kpoints(shape):
+    """One k per primitive cell of the box: 4*Nx*Ny*Nz points (units 2pi/a).
+
+    k = (n1/Nx, n2/Ny, n3/Nz). fcc reciprocal vectors (2,0,0) and (1,1,1)
+    make n_i ~ n_i + 2N_i and (n1,n2,n3) ~ (n1+Nx, n2+Ny, n3+Nz), so
+    n1 < 2Nx, n2 < 2Ny, n3 < Nz lists each distinct k exactly once.
+    """
+    nx, ny, nz = shape
+    n = np.array(list(itertools.product(range(2*nx), range(2*ny), range(nz))))
+    return n/np.asarray(shape, float)
+
+
+def folded_spectrum(shape, spin=True, chunk=20000):
+    """Exact periodic-box spectrum: (k-points, eigenvalues[nk, nbands])."""
+    frac = box_kpoints(shape)
+    energy = np.concatenate([bloch_batch(frac[i:i+chunk], spin)
+                             for i in range(0, len(frac), chunk)])
+    return frac, energy
+
+
+def box_edges(shape, spin=True):
+    """Fast E_v^box, E_c^box, and lowest conduction k-star for a periodic box."""
+    occupied = 8 if spin else 4
+    frac, energy = folded_spectrum(shape, spin)
+    ev, ec = energy[:, occupied-1].max(), energy[:, occupied].min()
+    kc = frac[np.argmin(energy[:, occupied])]
+    ndeg = int(np.sum(np.abs(energy[:, occupied:] - ec) < BOX_DEGEN_TOL))
+    return ev, ec, kc, ndeg
+
+
+# ============================================================================
+# SOLVER: shift-invert LOBPCG (copied from silicon_pure_box.py)
+# Finds the nlevels states just above (side='above') or below sigma using
+# (H - sigma)^-1 from silicon_unstrained.shift_invert_op (MKL Pardiso).
+# Block method, so degenerate multiplets come back complete.
+# ============================================================================
+
+def solve_edge(h, sigma, nlevels, side, seed=0, tol=1e-8, maxiter=500,
+               res_tol=1e-8, chunk=10):
+    """The nlevels eigenstates just above (side='above') or below sigma.
+
+    Block solver (LOBPCG) on the shift-inverted operator (H-sigma)^-1 (MKL Pardiso), so exact
+    multiplets are returned complete. ARPACK eigsh, as in solve_near, is a
+    single-vector Krylov method and can drop members of degenerate multiplets
+    (seen here: a 12-fold box level came back as 9). sigma must lie in a gap
+    so that all wanted states are on one side of it.
+
+    LOBPCG's own stopping test requires EVERY block vector to converge,
+    including the guard vectors; when the guards cut a large degenerate shell
+    they never converge and LOBPCG runs to maxiter. So LOBPCG is run in short
+    chunks, restarted from its last block, and stopped as soon as the wanted
+    nlevels states have ||H v - E v|| < res_tol (eV).
+    """
+    n = h.shape[0]
+    t0 = time.perf_counter()
+    op = shift_invert_op(h, sigma)   # MKL Pardiso (SuperLU fallback), block-capable
+    print(f'  [{side}] factorization: {time.perf_counter() - t0:.1f} s', flush=True)
+    # Guard vectors: enough to cover the next 12-fold box shell, so the block edge
+    # does not cut it (a cut shell roughly doubles the iteration count).
+    block = nlevels + max(16, nlevels//2)
+    x = np.random.default_rng(seed).normal(size=(n, block)) + 0j
+    done = 0
+    t0 = time.perf_counter()
+    while True:
+        with warnings.catch_warnings():  # convergence is checked by the residuals below
+            warnings.simplefilter('ignore', UserWarning)
+            _, x = lobpcg(op, x, largest=(side == 'above'), tol=tol,
+                          maxiter=min(chunk, maxiter - done))
+        done += chunk
+        energy = np.real(np.einsum('ij,ij->j', x.conj(), h @ x))
+        order = np.argsort(energy) if side == 'above' else np.argsort(energy)[::-1]
+        e, vec = energy[order][:nlevels], x[:, order][:, :nlevels]
+        residual = np.linalg.norm(h @ vec - vec*e, axis=0)
+        print(f'  [{side}] {done:4d} it, {time.perf_counter() - t0:7.1f} s, '
+              f'max residual {residual.max():.1e} eV', flush=True)
+        if residual.max() < res_tol or done >= maxiter:
+            break
+    if residual.max() >= res_tol:
+        warnings.warn(f'solve_edge({side}): max residual {residual.max():.1e} eV '
+                      f'after {done} iterations')
+    return e, vec, residual
 
 
 def bulk_edges(spin=True):
@@ -141,39 +258,33 @@ def bulk_edges(spin=True):
     return float(vbm), float(cbm), float(fraction)
 
 
-def solve_near(h, sigma, nstates=12, tol=1e-10):
-    """States nearest sigma, NOT guaranteed to include every donor bound state.
-    Sparse LU in shift-invert can use much more memory than h itself.
-    """
-    # if not 1 <= nstates < h.shape[0]-1 or not np.isfinite(sigma):
-    #     raise ValueError('invalid nstates or sigma')
-    # rng = np.random.default_rng(18)
-    # v0 = rng.normal(size=h.shape[0])
-    # if np.iscomplexobj(h.data):
-    #     v0 = v0 + 1j*rng.normal(size=h.shape[0])
-
-    energy, vectors = eigsh(h, k=nstates, sigma=sigma, which='LM', tol=tol,)
-                            # ncv=min(h.shape[0]-1, max(2*nstates+1, 40)), v0=v0)
+def group_levels(energy, tol=DEGEN_TOL):
+    """Indices of sorted energies grouped into degenerate levels (gap < tol)."""
     order = np.argsort(energy)
-    energy, vectors = energy[order], vectors[:, order]
-    vectors /= np.linalg.norm(vectors, axis=0)
-    residual = np.linalg.norm(h@vectors-vectors*energy, axis=0)
-    # if np.max(residual) > 1e-7:
-        # raise RuntimeError(f'eigenpair residual too large: {residual.max():.3g} eV')
-    return energy, vectors, residual
+    groups = [[order[0]]]
+    for i in order[1:]:
+        if energy[i] - energy[groups[-1][-1]] < tol:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    return groups
 
 
 def main():
-    # command line interface
-    parser = argparse.ArgumentParser(description=__doc__)
+    t_start = time.perf_counter()
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--ncells', type=int, nargs='+', default=None,
                         help='cells per axis: one value or three (Nx Ny Nz); default NCELLS')
     parser.add_argument('--periodic', choices=['true', 'false'], nargs='+', default=None,
                         help='boundary condition: one value or three (x y z); default PERIODIC')
     parser.add_argument('--spinless', action='store_true')
     parser.add_argument('--nstates', type=int, default=NSTATES)
-    parser.add_argument('--sigma', type=float, default=SIGMA,
-                        help='absolute target energy in eV; default CBM-0.07')
+    parser.add_argument('--sigma', type=float, default=None,
+                        help='absolute shift-invert target in eV; default E_c^box - SIGMA_BELOW')
+    parser.add_argument('--sigma-below', type=float, default=SIGMA_BELOW,
+                        help='target = E_c^box - this (eV), used when --sigma is not given')
+    parser.add_argument('--degen-tol', type=float, default=DEGEN_TOL)
     parser.add_argument('--lambda-bi', type=float, default=LAMBDA_BI)
     parser.add_argument('--build-only', action='store_true')
     parser.add_argument('--save-vectors', action='store_true')
@@ -185,58 +296,107 @@ def main():
     if len(np.atleast_1d(ncells)) not in (1, 3) or len(np.atleast_1d(periodic)) not in (1, 3):
         parser.error('--ncells and --periodic take 1 or 3 values')
     shape, lengths, pbc = box_geometry(ncells, periodic)
+    norb = 20 if spin else 10
 
-
-    # main physics part starts from here
+    # ---- reference energies ----
     vbm, cbm, valley = bulk_edges(spin)
-    print(f'VBM={vbm:.9f}, CBM={cbm:.9f} eV; valley k/(2pi/a)={valley:.7f}', flush=True)
+    print(f'bulk VBM={vbm:.9f}, CBM={cbm:.9f} eV; valley k/(2pi/a)={valley:.7f}', flush=True)
     print(f'Box {shape} cells = {lengths} Angstrom; periodic (x,y,z) = {tuple(bool(p) for p in pbc)}', flush=True)
+    if np.all(pbc):
+        # ---- PURE-Si BOX REFERENCE (folded spectrum; see box_edges above) ----
+        _, ec_box, kc, ndeg = box_edges(shape, spin)    # exact E_c^box of the same box
+        ref_label = 'E_c^box'
+        print(f'E_c^box = {ec_box:.9f} eV (E_c^box - CBM = {1000*(ec_box-cbm):.3f} meV, '
+              f'{ndeg}-fold); binding energies E_B = E_c^box - E', flush=True)
+    else:
+        ec_box, ref_label = cbm, 'CBM_bulk'
+        print('Open axes: no folded box edge; E_B measured from the bulk CBM. '
+              'Open faces are unpassivated (dangling-bond gap states possible).', flush=True)
+
+    # ---- Hamiltonian ----
+    t0 = time.perf_counter()
     h, positions, donor, radius, potential = make_donor(shape, spin, lambda_bi=args.lambda_bi,
                                                         periodic=pbc)
     storage = (h.data.nbytes+h.indices.nbytes+h.indptr.nbytes)/2**20
-    print(f'{len(positions)} atoms; H={h.shape}; CSR={storage:.2f} MiB', flush=True)
-    print(f'Bi site {donor}, position {positions[donor]} Angstrom', flush=True)
-    print('Small boxes are NOT isolated-donor results; open faces are unpassivated.', flush=True)
+    print(f'{len(positions)} atoms; H={h.shape}; CSR={storage:.2f} MiB; built in '
+          f'{time.perf_counter()-t0:.1f} s', flush=True)
+    print(f'Bi site {donor}, position {positions[donor]} Angstrom; '
+          f'distance to nearest image {lengths[pbc].min() if np.any(pbc) else float("inf"):.1f} Angstrom',
+          flush=True)
     if args.build_only:
         return
-    sigma = cbm-0.07 if args.sigma is None else args.sigma
-    print(f'Shift-invert target {sigma:.9f} eV; LU memory exceeds CSR storage.', flush=True)
-    energy, vectors, residual = solve_near(h, sigma, args.nstates)
-    norb = 20 if spin else 10
-    probability = np.sum(np.abs(vectors.reshape(len(positions), norb, -1))**2, axis=1)
-    # Outer 20% of the donor-centred box, along any axis.
+
+    # ---- solve: shift-invert LOBPCG, looking upward from below the donor levels ----
+    sigma = ec_box - args.sigma_below if args.sigma is None else args.sigma
+    print(f'\nShift-invert target sigma = {sigma:.6f} eV ({1000*(ec_box-sigma):.1f} meV below '
+          f'{ref_label}); {args.nstates} states above it', flush=True)
+    t0 = time.perf_counter()
+    energy, vectors, residual = solve_edge(h, sigma, args.nstates, 'above')
+    t_solve = time.perf_counter() - t0
+    if np.any(energy < sigma):
+        print('WARNING: states below sigma returned; check sigma placement', flush=True)
+    if energy.min() - sigma < 0.3*(ec_box - sigma):
+        print(f'WARNING: lowest state is only {1000*(energy.min()-sigma):.1f} meV above sigma; '
+              'deeper states may lie BELOW sigma and be missed. Lower sigma (--sigma-below) '
+              'and rerun.', flush=True)
+
+    # ---- per-state diagnostics ----
+    amp = vectors.reshape(len(positions), norb, -1)
+    probability = np.sum(np.abs(amp)**2, axis=1)              # (atoms, states)
     delta = min_image(positions-positions[donor], lengths, pbc)
-    outer = np.any(np.abs(delta) >= 0.4*lengths, axis=1)
+    outer = np.any(np.abs(delta) >= 0.4*lengths, axis=1)      # outer 20% of the box, any axis
     outer_weight = probability[outer].sum(axis=0)
-    rms_radius = np.sqrt((radius**2)@probability)
-    # S3 proxy, in units of |s(0)|^2; NOT absolute hyperfine MHz.
-    donor_amplitude = vectors.reshape(len(positions), norb, -1)[donor]
-    if spin:
-        contact = np.sum(np.abs(donor_amplitude[0:2]+0.058*donor_amplitude[18:20])**2, axis=0)
+    rms_radius = np.sqrt((radius**2) @ probability)
+    donor_amp = amp[donor]
+    if spin:   # orbital-major: s up/down = 0,1; s* up/down = 18,19
+        contact = np.sum(np.abs(donor_amp[0:2] + R_SSTAR*donor_amp[18:20])**2, axis=0)
     else:
-        contact = np.abs(donor_amplitude[0]+0.058*donor_amplitude[9])**2
-    in_gap = (energy > vbm) & (energy < cbm)
-    table = np.column_stack([energy, 1000*(cbm-energy), residual, probability[donor],
-                             rms_radius, outer_weight, contact, in_gap.astype(int)])
-    out = Path(args.out)
+        contact = np.abs(donor_amp[0] + R_SSTAR*donor_amp[9])**2
+    binding = 1000*(ec_box - energy)                          # meV, positive = bound
+    del amp
+
+    # ---- per-level summary ----
+    groups = group_levels(energy, args.degen_tol)
+    print(f'\nLevels (grouped within {1000*args.degen_tol:.2f} meV). E_B = {ref_label} - E. '
+          f'Contact = |c_s + {R_SSTAR} c_s*|^2 at Bi, summed over the level.')
+    print('   E (eV)      E_B (meV)  deg   P(Bi)    contact    rms r (A)  outer wt   max resid')
+    for g in groups:
+        g = np.array(g)
+        print(f'{energy[g].mean(): .8f} {binding[g].mean():10.3f} {len(g):4d} '
+              f'{probability[donor, g].mean():8.5f} {contact[g].sum():10.3e} '
+              f'{rms_radius[g].mean():10.2f} {outer_weight[g].mean():9.5f} {residual[g].max():10.1e}')
+    print('Expect 1s(A1) as the deepest 2-fold level with the largest P(Bi) and contact; '
+          '1s(T2) (split 2+4 by Bi SOC) and 1s(E) (4) above it.')
+    print(f'outer wt = weight in the outer 20% of the box along any axis '
+          f'({outer.mean():.3f} of all atoms; a uniform state gives ~{outer.mean():.2f}). '
+          'Converged, well-contained states should have outer wt << that.')
+    if len(groups[-1]) < 2 and spin:
+        print('Note: the topmost level may be cut by --nstates; raise it to see that level complete.')
+
+    # ---- save ----
+    stem = args.out or ('results/bi_donor_' + 'x'.join(map(str, shape))
+                        + ('' if np.all(pbc) else '_open') + ('' if spin else '_spinless'))
+    out = Path(stem)
     out.parent.mkdir(parents=True, exist_ok=True)
+    table = np.column_stack([energy, binding, residual, probability[donor],
+                             rms_radius, outer_weight, contact])
     np.savetxt(str(out)+'.dat', table,
-               header='E_eV CBM_minus_E_meV residual_eV P_Bi rms_radius_A outer_weight contact_proxy in_bulk_gap')
-    data = dict(energy_eV=energy, positions_A=positions, donor_index=donor,
-                probability=probability, radius_A=radius, tail_eV=potential,
-                residual_eV=residual, vbm_eV=vbm, cbm_eV=cbm, valley_fraction=valley,
-                ncells=shape, periodic=pbc, spin=spin, sigma_eV=sigma, lambda_bi=args.lambda_bi,
-                central_cell_U_eV=U_BI,
+               header=f'E_eV E_B_meV(from {ref_label}) residual_eV P_Bi rms_radius_A outer_weight contact_proxy')
+    data = dict(energy_eV=energy, binding_meV=binding, Ec_box_eV=ec_box, reference=ref_label,
+                positions_A=positions, donor_index=donor, probability=probability,
+                radius_A=radius, tail_eV=potential, residual_eV=residual,
+                vbm_eV=vbm, cbm_eV=cbm, valley_fraction=valley, ncells=shape, periodic=pbc,
+                spin=spin, sigma_eV=sigma, lambda_bi=args.lambda_bi, central_cell_U_eV=U_BI,
                 boundary_model='minimum_image_on_periodic_axes',
-                contact_proxy=contact, outer_weight=outer_weight)
+                contact_proxy=contact, outer_weight=outer_weight, rms_radius_A=rms_radius,
+                level_groups=np.array([len(g) for g in groups]))
     if args.save_vectors:
         data['eigenvectors'] = vectors
     np.savez_compressed(str(out)+'.npz', **data)
-    print('E (eV)     CBM-E (meV)    residual (eV)   outer weight')
-    for e, b, r, w in zip(energy, 1000*(cbm-energy), residual, outer_weight):
-        print(f'{e: .8f} {b:12.5f} {r:14.3e} {w:12.5f}')
-    print('In-gap energies are candidates, not proof of isolated donor localization.')
-    print(f'Saved {out}.dat and {out}.npz')
+    print(f'\nSaved {out}.dat and {out}.npz')
+    print(f'Solve time {t_solve:.1f} s; peak memory (RSS) '
+          f'{resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024**2:.1f} GB; '
+          f'total {time.perf_counter()-t_start:.1f} s')
 
 
 if __name__ == '__main__':

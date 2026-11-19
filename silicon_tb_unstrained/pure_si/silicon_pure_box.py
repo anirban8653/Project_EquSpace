@@ -87,7 +87,7 @@ def bloch_batch(frac, spin=True):
 
 
 def solve_edge(h, sigma, nlevels, side, seed=0, tol=1e-8, maxiter=500,
-               res_tol=1e-8, chunk=20):
+               res_tol=1e-8, chunk=10):
     """The nlevels eigenstates just above (side='above') or below sigma.
 
     Block solver (LOBPCG) on the shift-inverted operator (H-sigma)^-1 (MKL Pardiso), so exact
@@ -300,6 +300,8 @@ def main():
         save['Ev_box_eV'] = ref[0].max()
     np.savez(str(out) + '.npz', **save)
     print(f'\nSaved {out}.npz  (Ec_box_eV is the reference for donor binding energies)')
+    import resource   # Linux: ru_maxrss in kB; includes Pardiso's factor (allocated in-process)
+    print(f'Peak memory (RSS): {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024**2:.1f} GB')
     print(f'Total time: {time.perf_counter() - t_start:.2f} s')
 
 

@@ -189,7 +189,7 @@ def make_real_space(ncells=10, periodic=True, spin=True):
 #   3. SciPy SuperLU with a symmetric-structure ordering.
 # All three accept a block of right-hand sides (matmat), which LOBPCG uses.
 
-def shift_invert_op(H, sigma, refine=2):
+def shift_invert_op(H, sigma, refine=0):
     n = H.shape[0]
     M = (H - sigma*sp.identity(n, format='csr', dtype=H.dtype)).tocsr()
     cplx = np.iscomplexobj(M.data)
@@ -245,9 +245,7 @@ if __name__ == "__main__":
     t0 = time.perf_counter()
     H, positions = make_real_space(ncells=NCELLS, periodic=True, spin=True)
     t_build = time.perf_counter() - t0
-    print(f"Real-space Hamiltonian built in {t_build:.2f} s", flush=True)
-    nnz_pct = 100.0 * H.nnz / (H.shape[0] * H.shape[1])
-    print("Hamiltonian shape:", H.shape, f"| nonzeros: {H.nnz} ({nnz_pct:.6f}% of entries)", flush=True)
+    print("Hamiltonian shape:", H.shape, "| nonzeros:", H.nnz)
     Hc = H.tocsr()
     sparse_bytes = Hc.data.nbytes + Hc.indices.nbytes + Hc.indptr.nbytes
     dense_bytes = H.shape[0] * H.shape[1] * H.dtype.itemsize
