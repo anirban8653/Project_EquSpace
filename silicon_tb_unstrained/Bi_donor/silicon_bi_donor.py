@@ -7,8 +7,11 @@ No strain or hyperfine Hamiltonian yet.
 Solver: shift-invert LOBPCG (solve_edge below, MKL Pardiso LDL^H).
 sigma sits in the gap BELOW the donor levels and the solver looks upward, so
 the donor 1s manifold (A1 x2, T2 x6, E x4 with spin) comes back complete,
-followed by the next states. Binding energies are measured from E_c^box, the
-conduction edge of the SAME periodic box (exact, from the folded spectrum).
+followed by the next states. Binding energies are measured from the BULK CBM
+(E_B = CBM - E) for every box size and boundary condition, so the series varies
+smoothly with N. E_c^box, the conduction edge of the SAME periodic box (exact,
+from the folded spectrum), wiggles with k-grid commensurability; it is still
+computed and saved (E_B_box = E_c^box - E) as a diagnostic.
 """
 import argparse
 import itertools
@@ -31,8 +34,8 @@ NCELLS = 4             # conventional cells per axis: int, or (Nx, Ny, Nz); box 
 PERIODIC = True        # periodic boundaries: bool, or (px, py, pz) per axis
 SPIN = True            # include spin-orbit / spin degrees of freedom
 NSTATES = 16           # states returned: the 12-state 1s manifold + a few above it
-SIGMA_BELOW = 0.35     # eV: shift-invert target = E_c^box - SIGMA_BELOW. Must lie BELOW 1s(A1):
-                       # ~71 meV when converged, but ~217 meV below E_c^box in a 4-cell box.
+SIGMA_BELOW = 0.35     # eV: shift-invert target = bulk CBM - SIGMA_BELOW. Must lie BELOW 1s(A1):
+                       # ~71 meV below CBM when converged, ~166 meV in a 4-cell box.
 DEGEN_TOL = 1e-4       # eV: levels closer than this are grouped as one degenerate level
 OUT = None             # default: results/bi_donor_<Nx>x<Ny>x<Nz>[_open][_spinless]
 # ----------------------------------------------------------------------------
@@ -132,12 +135,12 @@ def make_donor(ncells=NCELLS, spin=SPIN, donor_index=None, lambda_bi=LAMBDA_BI,
 
 # ============================================================================
 # PURE-Si BOX REFERENCE: E_c^box from the folded spectrum
-# (copied from silicon_pure_box.py; used ONLY to get the reference E_c^box)
+# (copied from silicon_pure_box.py; used ONLY to get E_c^box as a diagnostic)
 # A periodic box of Nx*Ny*Nz conventional cells contains exactly the bulk
 # Bloch states at k = 2pi/a (n1/Nx, n2/Ny, n3/Nz). Diagonalising the 40x40
 # Bloch Hamiltonian at those 4*Nx*Ny*Nz k-points gives the exact pure-box
-# spectrum in seconds; its lowest conduction energy is E_c^box, the
-# reference for donor binding energies E_B = E_c^box - E (same box size).
+# spectrum in seconds; its lowest conduction energy is E_c^box. Binding
+# energies use the bulk CBM; E_c^box - E is saved alongside for comparison.
 # Validated against the real-space sparse solve to <= 2e-13 eV (5-16 cells).
 # ============================================================================
 
@@ -281,9 +284,9 @@ def main():
     parser.add_argument('--spinless', action='store_true')
     parser.add_argument('--nstates', type=int, default=NSTATES)
     parser.add_argument('--sigma', type=float, default=None,
-                        help='absolute shift-invert target in eV; default E_c^box - SIGMA_BELOW')
+                        help='absolute shift-invert target in eV; default CBM - SIGMA_BELOW')
     parser.add_argument('--sigma-below', type=float, default=SIGMA_BELOW,
-                        help='target = E_c^box - this (eV), used when --sigma is not given')
+                        help='target = bulk CBM - this (eV), used when --sigma is not given')
     parser.add_argument('--degen-tol', type=float, default=DEGEN_TOL)
     parser.add_argument('--lambda-bi', type=float, default=LAMBDA_BI)
     parser.add_argument('--build-only', action='store_true')
@@ -305,13 +308,14 @@ def main():
     if np.all(pbc):
         # ---- PURE-Si BOX REFERENCE (folded spectrum; see box_edges above) ----
         _, ec_box, kc, ndeg = box_edges(shape, spin)    # exact E_c^box of the same box
-        ref_label = 'E_c^box'
         print(f'E_c^box = {ec_box:.9f} eV (E_c^box - CBM = {1000*(ec_box-cbm):.3f} meV, '
-              f'{ndeg}-fold); binding energies E_B = E_c^box - E', flush=True)
+              f'{ndeg}-fold); diagnostic only', flush=True)
     else:
-        ec_box, ref_label = cbm, 'CBM_bulk'
-        print('Open axes: no folded box edge; E_B measured from the bulk CBM. '
+        ec_box = np.nan
+        print('Open axes: no folded box edge. '
               'Open faces are unpassivated (dangling-bond gap states possible).', flush=True)
+    ref, ref_label = cbm, 'CBM_bulk'
+    print('Binding energies E_B = CBM_bulk - E (bulk reference for all box sizes)', flush=True)
 
     # ---- Hamiltonian ----
     t0 = time.perf_counter()
@@ -327,15 +331,15 @@ def main():
         return
 
     # ---- solve: shift-invert LOBPCG, looking upward from below the donor levels ----
-    sigma = ec_box - args.sigma_below if args.sigma is None else args.sigma
-    print(f'\nShift-invert target sigma = {sigma:.6f} eV ({1000*(ec_box-sigma):.1f} meV below '
+    sigma = ref - args.sigma_below if args.sigma is None else args.sigma
+    print(f'\nShift-invert target sigma = {sigma:.6f} eV ({1000*(ref-sigma):.1f} meV below '
           f'{ref_label}); {args.nstates} states above it', flush=True)
     t0 = time.perf_counter()
     energy, vectors, residual = solve_edge(h, sigma, args.nstates, 'above')
     t_solve = time.perf_counter() - t0
     if np.any(energy < sigma):
         print('WARNING: states below sigma returned; check sigma placement', flush=True)
-    if energy.min() - sigma < 0.3*(ec_box - sigma):
+    if energy.min() - sigma < 0.3*(ref - sigma):
         print(f'WARNING: lowest state is only {1000*(energy.min()-sigma):.1f} meV above sigma; '
               'deeper states may lie BELOW sigma and be missed. Lower sigma (--sigma-below) '
               'and rerun.', flush=True)
@@ -352,17 +356,18 @@ def main():
         contact = np.sum(np.abs(donor_amp[0:2] + R_SSTAR*donor_amp[18:20])**2, axis=0)
     else:
         contact = np.abs(donor_amp[0] + R_SSTAR*donor_amp[9])**2
-    binding = 1000*(ec_box - energy)                          # meV, positive = bound
+    binding = 1000*(ref - energy)                             # meV below bulk CBM, positive = bound
+    binding_box = 1000*(ec_box - energy)                      # meV below E_c^box (NaN if open)
     del amp
 
     # ---- per-level summary ----
     groups = group_levels(energy, args.degen_tol)
     print(f'\nLevels (grouped within {1000*args.degen_tol:.2f} meV). E_B = {ref_label} - E. '
           f'Contact = |c_s + {R_SSTAR} c_s*|^2 at Bi, summed over the level.')
-    print('   E (eV)      E_B (meV)  deg   P(Bi)    contact    rms r (A)  outer wt   max resid')
+    print('   E (eV)      E_B (meV)  E_B box    deg   P(Bi)    contact    rms r (A)  outer wt   max resid')
     for g in groups:
         g = np.array(g)
-        print(f'{energy[g].mean(): .8f} {binding[g].mean():10.3f} {len(g):4d} '
+        print(f'{energy[g].mean(): .8f} {binding[g].mean():10.3f} {binding_box[g].mean():9.3f} {len(g):4d} '
               f'{probability[donor, g].mean():8.5f} {contact[g].sum():10.3e} '
               f'{rms_radius[g].mean():10.2f} {outer_weight[g].mean():9.5f} {residual[g].max():10.1e}')
     print('Expect 1s(A1) as the deepest 2-fold level with the largest P(Bi) and contact; '
@@ -378,11 +383,13 @@ def main():
                         + ('' if np.all(pbc) else '_open') + ('' if spin else '_spinless'))
     out = Path(stem)
     out.parent.mkdir(parents=True, exist_ok=True)
-    table = np.column_stack([energy, binding, residual, probability[donor],
+    table = np.column_stack([energy, binding, binding_box, residual, probability[donor],
                              rms_radius, outer_weight, contact])
     np.savetxt(str(out)+'.dat', table,
-               header=f'E_eV E_B_meV(from {ref_label}) residual_eV P_Bi rms_radius_A outer_weight contact_proxy')
-    data = dict(energy_eV=energy, binding_meV=binding, Ec_box_eV=ec_box, reference=ref_label,
+               header=f'E_eV E_B_meV(from {ref_label}) E_B_box_meV(from E_c^box) residual_eV P_Bi '
+                      'rms_radius_A outer_weight contact_proxy')
+    data = dict(energy_eV=energy, binding_meV=binding, binding_box_meV=binding_box,
+                Ec_box_eV=ec_box, reference=ref_label,
                 positions_A=positions, donor_index=donor, probability=probability,
                 radius_A=radius, tail_eV=potential, residual_eV=residual,
                 vbm_eV=vbm, cbm_eV=cbm, valley_fraction=valley, ncells=shape, periodic=pbc,
