@@ -11,13 +11,6 @@ Two independent routes for a fully periodic box:
   * sparse  - shift-invert + LOBPCG on the real-space H from make_real_space,
               i.e. literally the same matrix as the donor run minus the Bi terms.
 They must agree; the check validates make_real_space as well.
-
-Shifted supercell point (--kshift s1 s2 s3, units of the box reciprocal
-vectors 2pi/L_j): the box is sampled at supercell wavevector K instead of
-supercell Gamma (twisted boundary conditions psi(r+L) = exp(iK.L) psi(r)).
-The folded grid becomes k = 2pi ((n1+s1)/Nx, (n2+s2)/Ny, (n3+s3)/Nz)/a and
-the sparse route uses make_real_space(..., kshift=s). (0.25,0.25,0.25) is the
-simple-cubic mean-value (Baldereschi-type) point used in DFT supercells.
 Open (non-periodic) axes: only the sparse route; surfaces are unpassivated,
 so dangling-bond states will appear in the gap.
 Energies eV; lengths Angstrom; k in units of 2pi/a.
@@ -43,7 +36,6 @@ PERIODIC = True        # periodic boundaries: bool, or (px, py, pz)
 SPIN = True            # include spin-orbit / spin degrees of freedom
 NLEVELS = 12           # conduction states requested (sparse route): the lowest 12-fold shell
 DEGEN_TOL = 1e-6       # eV; levels closer than this are grouped as degenerate
-KSHIFT = (0.0, 0.0, 0.0)  # supercell K in units of 2pi/L_j; (0.25,0.25,0.25) = shifted point
 OUT = None               # default: results/si_box_<Nx>x<Ny>x<Nz>[_open]
 # ----------------------------------------------------------------------------
 
@@ -140,17 +132,16 @@ def solve_edge(h, sigma, nlevels, side, seed=0, tol=1e-8, maxiter=500,
     return e, vec, residual
 
 
-def box_kpoints(shape, kshift=KSHIFT):
+def box_kpoints(shape):
     """One k per primitive cell of the box: 4*Nx*Ny*Nz points (units 2pi/a).
 
-    k = ((n1+s1)/Nx, (n2+s2)/Ny, (n3+s3)/Nz), s = kshift (0 = supercell Gamma).
-    fcc reciprocal vectors (2,0,0) and (1,1,1) make n_i ~ n_i + 2N_i and
-    (n1,n2,n3) ~ (n1+Nx, n2+Ny, n3+Nz); these do not involve s, so
-    n1 < 2Nx, n2 < 2Ny, n3 < Nz lists each distinct k exactly once for any s.
+    k = (n1/Nx, n2/Ny, n3/Nz). fcc reciprocal vectors (2,0,0) and (1,1,1)
+    make n_i ~ n_i + 2N_i and (n1,n2,n3) ~ (n1+Nx, n2+Ny, n3+Nz), so
+    n1 < 2Nx, n2 < 2Ny, n3 < Nz lists each distinct k exactly once.
     """
     nx, ny, nz = shape
-    n = np.array(list(itertools.product(range(2*nx), range(2*ny), range(nz))), float)
-    return (n + np.broadcast_to(np.asarray(kshift, float), (3,)))/np.asarray(shape, float)
+    n = np.array(list(itertools.product(range(2*nx), range(2*ny), range(nz))))
+    return n/np.asarray(shape, float)
 
 
 _G = np.array([g for g in itertools.product(range(-2, 3), repeat=3)
@@ -181,43 +172,34 @@ def group_levels(energy, tol=DEGEN_TOL):
     return [[np.mean([e for _, e in g]), len(g), [i for i, _ in g]] for *_, g in groups]
 
 
-def folded_spectrum(shape, spin=True, chunk=20000, kshift=KSHIFT):
-    """Exact periodic-box spectrum at supercell K=kshift: (k-points, eigenvalues[nk, nbands])."""
-    frac = box_kpoints(shape, kshift)
+def folded_spectrum(shape, spin=True, chunk=20000):
+    """Exact periodic-box spectrum: (k-points, eigenvalues[nk, nbands])."""
+    frac = box_kpoints(shape)
     energy = np.concatenate([bloch_batch(frac[i:i+chunk], spin)
                              for i in range(0, len(frac), chunk)])
     return frac, energy
 
 
-def box_edges(shape, spin=True, kshift=KSHIFT):
+def box_edges(shape, spin=True):
     """Fast E_v^box, E_c^box, and lowest conduction k-star for a periodic box."""
     occupied = 8 if spin else 4
-    frac, energy = folded_spectrum(shape, spin, kshift=kshift)
+    frac, energy = folded_spectrum(shape, spin)
     ev, ec = energy[:, occupied-1].max(), energy[:, occupied].min()
     kc = frac[np.argmin(energy[:, occupied])]
     ndeg = int(np.sum(np.abs(energy[:, occupied:] - ec) < DEGEN_TOL))
     return ev, ec, kc, ndeg
 
 
-def scan(cells, spin=True, kshift=KSHIFT):
-    """Table of E_c^box - CBM_bulk and E_v^box - VBM_bulk versus box size (cubic, periodic)."""
+def scan(cells, spin=True):
+    """Table of E_c^box - CBM_bulk versus box size (cubic, periodic)."""
     vbm, cbm, valley = bulk_edges(spin)
-    s = np.broadcast_to(np.asarray(kshift, float), (3,))
-    print(f'bulk VBM={vbm:.6f}  CBM={cbm:.6f} eV; valley at k={valley:.4f} (2pi/a); '
-          f'supercell K = {tuple(float(x) for x in s)} x 2pi/L')
-    print(' N   L(nm)   atoms   Ec_box-CBM(meV)  deg   Ev_box-VBM(meV)  deg   lowest-cond k (2pi/a)')
-    rows = []
+    print(f'bulk VBM={vbm:.6f}  CBM={cbm:.6f} eV; valley at k={valley:.4f} (2pi/a)')
+    print(' N   L(nm)   atoms     Ec_box-CBM(meV)  deg  lowest k-star   N*k0 - nearest int')
     for n in cells:
-        frac, energy = folded_spectrum((n, n, n), spin, kshift=s)
-        occ = 8 if spin else 4
-        ec, ev = energy[:, occ].min(), energy[:, occ-1].max()
-        cdeg = int(np.sum(np.abs(energy[:, occ:] - ec) < DEGEN_TOL))
-        vdeg = int(np.sum(np.abs(energy[:, :occ] - ev) < DEGEN_TOL))
-        kc = reduce_k(frac[np.argmin(energy[:, occ])])
-        print(f'{n:3d} {n*A/10:6.2f} {8*n**3:8d} {1000*(ec-cbm):14.3f} {cdeg:5d} {1000*(ev-vbm):14.3f} {vdeg:5d}   '
-              f'({kc[0]:+.4f},{kc[1]:+.4f},{kc[2]:+.4f})')
-        rows.append((n, 1000*(ec-cbm), cdeg, 1000*(ev-vbm), vdeg))
-    return np.array(rows)
+        _, ec, kc, ndeg = box_edges((n, n, n), spin)
+        mis = n*valley - round(n*valley)
+        print(f'{n:3d} {n*A/10:6.2f} {8*n**3:8d} {1000*(ec-cbm):14.3f} {ndeg:6d}  '
+              f'{star_label(kc):14s} {mis:+.3f}')
 
 
 def main():
@@ -231,23 +213,16 @@ def main():
     parser.add_argument('--nlevels', type=int, default=NLEVELS)
     parser.add_argument('--valence', action='store_true',
                         help='also solve the valence edge in the sparse route (off by default: '
-                             'at supercell Gamma E_v^box is the bulk VBM; with --kshift it is not)')
+                             'in a periodic box E_v^box is always the bulk VBM at Gamma)')
     parser.add_argument('--no-sparse', action='store_true',
                         help='skip the real-space shift-invert check (periodic boxes only)')
     parser.add_argument('--scan', type=int, nargs='+', metavar='N',
                         help='only tabulate E_c^box - CBM for cubic periodic boxes of these N')
-    parser.add_argument('--kshift', type=float, nargs='+', default=None,
-                        help='supercell K in units of 2pi/L: one value or three (s1 s2 s3); '
-                             'default KSHIFT (Gamma). 0.25 = shifted mean-value point')
     parser.add_argument('--out', default=OUT)
     args = parser.parse_args()
     spin = SPIN and not args.spinless
-    kshift = KSHIFT if args.kshift is None else args.kshift
-    if len(np.atleast_1d(kshift)) not in (1, 3):
-        parser.error('--kshift takes 1 or 3 values')
-    kshift = np.broadcast_to(np.asarray(kshift, float), (3,))
     if args.scan:
-        scan(args.scan, spin, kshift)
+        scan(args.scan, spin)
         return
     ncells = NCELLS if args.ncells is None else args.ncells
     periodic = PERIODIC if args.periodic is None else [p == 'true' for p in args.periodic]
@@ -257,11 +232,11 @@ def main():
     vbm, cbm, valley = bulk_edges(spin)
     print(f'bulk VBM={vbm:.9f}, CBM={cbm:.9f} eV; valley k/(2pi/a)={valley:.7f}')
     print(f'Box {shape} cells = {lengths} Angstrom; periodic = {tuple(bool(p) for p in pbc)}; '
-          f'{8*np.prod(shape)} atoms; supercell K = {tuple(float(x) for x in kshift)} x 2pi/L')
+          f'{8*np.prod(shape)} atoms')
 
     results = {}
     if np.all(pbc):
-        frac, bands = folded_spectrum(shape, spin, kshift=kshift)
+        frac, bands = folded_spectrum(shape, spin)
         flat = bands.ravel()
         kidx = np.repeat(np.arange(len(frac)), bands.shape[1])
         cond = flat >= bands[:, occupied].min() - 1e-12
@@ -288,7 +263,7 @@ def main():
 
     if not args.no_sparse or not np.all(pbc):
         t_sparse = time.perf_counter()
-        h, positions = make_real_space(shape, periodic=pbc, spin=spin, kshift=kshift)
+        h, positions = make_real_space(shape, periodic=pbc, spin=spin)
         print(f'\n[sparse] H={h.shape}; shift-invert + LOBPCG at the conduction edge' + (' and valence edge' if args.valence else '') + '...', flush=True)
         ce, _, cres = solve_edge(h, cbm - 0.01, args.nlevels, 'above')
         if args.valence:
@@ -311,12 +286,11 @@ def main():
                 msg += f', valence {np.abs(np.sort(ve) - results["folded"][0]).max():.2e} eV'
             print(msg)
 
-    tag = '' if not np.any(kshift) else '_K' + '_'.join(f'{x:g}' for x in kshift)
     out = Path(args.out or 'results/si_box_' + 'x'.join(map(str, shape))
-               + ('' if np.all(pbc) else '_open') + ('' if spin else '_spinless') + tag)
+               + ('' if np.all(pbc) else '_open') + ('' if spin else '_spinless'))
     out.parent.mkdir(parents=True, exist_ok=True)
     save = dict(vbm_bulk_eV=vbm, cbm_bulk_eV=cbm, valley_fraction=valley,
-                ncells=shape, periodic=pbc, spin=spin, kshift=kshift)
+                ncells=shape, periodic=pbc, spin=spin)
     for key, (v, c) in results.items():
         save[f'{key}_valence_eV'] = v
         save[f'{key}_conduction_eV'] = c

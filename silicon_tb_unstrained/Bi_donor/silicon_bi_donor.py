@@ -30,7 +30,7 @@ from silicon_unstrained import (A, BONDS, LAMBDA_SO, onsite, hopping, bloch_hami
 # ----------------------------------------------------------------------------
 # PARAMETER BLOCK: edit here (command-line flags override these defaults)
 # ----------------------------------------------------------------------------
-NCELLS = 4             # conventional cells per axis: int, or (Nx, Ny, Nz); box = NCELLS*A
+NCELLS = 5             # conventional cells per axis: int, or (Nx, Ny, Nz); box = NCELLS*A
 PERIODIC = True        # periodic boundaries: bool, or (px, py, pz) per axis
 SPIN = True            # include spin-orbit / spin degrees of freedom
 NSTATES = 16           # states returned: the 12-state 1s manifold + a few above it

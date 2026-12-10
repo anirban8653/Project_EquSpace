@@ -122,18 +122,10 @@ def bloch_hamiltonian(k, spin=True):
     return np.block([[h0,hab],[hab.conj().T,h0]])
 
 
-def make_real_space(ncells=10, periodic=True, spin=True, kshift=(0, 0, 0)):
+def make_real_space(ncells=10, periodic=True, spin=True):
     """Build CSR Hamiltonian and atom positions for a conventional-cell box.
 
     ncells: positive integer or (Nx,Ny,Nz). periodic: bool or three bools.
-    kshift: supercell wavevector K in units of the box reciprocal vectors
-            2pi/L_j (L_j = N_j a), e.g. (0.25,0.25,0.25) for the shifted
-            (Baldereschi-type) point; (0,0,0) is supercell Gamma.
-            Implemented as twisted boundary conditions psi(r+L_j) =
-            exp(2 pi i kshift_j) psi(r): every hopping that wraps across a
-            periodic face picks up that phase. Ignored on open axes.
-            The box then holds the bulk Bloch states with
-            k = 2pi/a ((n1+s1)/Nx, (n2+s2)/Ny, (n3+s3)/Nz).
     Returns H, positions (Angstrom). Atom index i owns H[i*norb:(i+1)*norb].
     Default periodic boundaries describe pristine bulk. Open boundaries are
     UNPASSIVATED and can produce dangling-bond gap states; they are not yet
@@ -145,49 +137,33 @@ def make_real_space(ncells=10, periodic=True, spin=True, kshift=(0, 0, 0)):
         raise ValueError('ncells must contain positive integers')
     shape=shape.astype(int) 
     pbc=np.broadcast_to(np.asarray(periodic,bool),(3,))
-    kshift=np.broadcast_to(np.asarray(kshift,dtype=float),(3,))
-    if not np.all(np.isfinite(kshift)):
-        raise ValueError('kshift must be finite')
-    twist=2*np.pi*np.where(pbc,kshift,0.0)   # phase per box length, per axis
     cells=np.indices(tuple(shape)).reshape(3,-1).T
     q=(4*cells[:,None,:]+BASIS_Q[None,:,:]).reshape(-1,3)
     lookup={tuple(r):i for i,r in enumerate(q)}
     rows=[]; cols=[]; values=[]
     h0=onsite(spin); norb=len(h0)
-    def add_blocks(sites_i,sites_j,block,phase=None):
+    def add_blocks(sites_i,sites_j,block):
         bi,bj=np.nonzero(np.abs(block)>1e-13)
         rows.append((np.asarray(sites_i)[:,None]*norb+bi).ravel())
         cols.append((np.asarray(sites_j)[:,None]*norb+bj).ravel())
-        if phase is None:
-            values.append(np.tile(block[bi,bj],len(sites_i)))
-        else:   # one phase per (i,j) pair
-            values.append((np.asarray(phase)[:,None]*block[bi,bj][None,:]).ravel())
+        values.append(np.tile(block[bi,bj],len(sites_i)))
     add_blocks(np.arange(len(q)),np.arange(len(q)),h0)
     a_sites=np.flatnonzero(np.all(q%2==0,axis=1))
     for d in BONDS:
-        src=[]; dst=[]; wraps=[]
+        src=[]; dst=[]
         for i in a_sites:
             target=q[i]+d
             if np.any(((target<0)|(target>=4*shape)) & ~pbc):
                 continue
-            wrapped=np.where(pbc,target%(4*shape),target)
-            j=lookup.get(tuple(wrapped))
+            target=np.where(pbc,target%(4*shape),target)
+            j=lookup.get(tuple(target))
             if j is not None:
                 src.append(i); dst.append(j)
-                wraps.append((target-wrapped)//(4*shape))   # box lengths crossed, per axis
         if src:
             t=hopping(d,spin)
-            if np.any(twist):
-                # <i|H|j> = T(d) exp(i K.m L): the neighbour is the image of j displaced by m boxes
-                phase=np.exp(1j*np.asarray(wraps)@twist)
-                add_blocks(src,dst,t,phase); add_blocks(dst,src,t.conj().T,phase.conj())
-            else:
-                add_blocks(src,dst,t); add_blocks(dst,src,t.conj().T)
+            add_blocks(src,dst,t); add_blocks(dst,src,t.conj().T)
     dim=len(q)*norb
-    vals=np.concatenate(values)
-    if np.any(twist) and not np.iscomplexobj(vals):
-        vals=vals.astype(complex)
-    h=coo_matrix((vals,(np.concatenate(rows),np.concatenate(cols))),shape=(dim,dim)).tocsr()
+    h=coo_matrix((np.concatenate(values),(np.concatenate(rows),np.concatenate(cols))),shape=(dim,dim)).tocsr()
     h.sum_duplicates()
     h.eliminate_zeros()
     return h,q*A/4
